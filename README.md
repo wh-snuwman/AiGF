@@ -71,6 +71,13 @@
 
 ### 성능 측정과 프롬프트 토큰 예산 (`scripts/bench.py`, `bot/budget.py`)
 - **서버 벤치마크** (GPU/Ollama 가 있는 곳에서): `python scripts/bench.py` 가 실제 캐릭터 프롬프트로 20번 요청해 **TTFT**(스트리밍으로 첫 토큰까지), 전체 생성 시간, 입력/출력 토큰, 생성 속도를 평균, P50, P95, P99 로 측정하고 GPU/VRAM 상태와 함께 `data/bench/<시각>.json` 에 저장합니다. 설정이나 프롬프트를 바꾼 뒤 `--compare data/bench/이전파일.json` 으로 전후 변화율을 봅니다. 응답 지연 3초 목표는 TTFT 와 전체 시간 각각의 P95 로 판정해 같이 출력합니다.
+- **Gemma 4 역할극 실험**: Ollama 서버에서 아래 순서로 실행합니다. 운영 모델 설정은 유지됩니다. `--roleplay`는 케이·아리스의 고정 입력과 생성 원문을 JSON의 `samples`에 저장합니다. 첫 토큰은 답변 본문 기준으로 재고, 빈 답변은 따로 집계합니다. 문법 교정과 디스코드 전송 지연은 이 측정에 포함되지 않습니다.
+
+  ```bash
+  python scripts/bench.py --model gemma3:12b --roleplay --n 18
+  ollama pull hf.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL
+  python scripts/bench.py --model hf.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL --no-think --roleplay --n 18 --compare data/bench/기준파일.json
+  ```
 - **토큰 계수 보정**: `python scripts/bench.py --calibrate` 가 모델로 글자당 토큰 수(한글/영문)를 실측해 `data/bench/calib.json` 에 저장하고, 예산 계산이 그 값을 씁니다(측정 전에는 넉넉한 기본값).
 - **토큰 예산** (`prompt.budget_tokens`, 기본 3200): system + 예시 + 대화 + 상황의 토큰 어림값이 예산을 넘으면 오래된 대화부터 줄입니다(현재 메시지와 최근 `keep_last` 개는 보호, 0 이면 끔). 줄인 내역은 trace 의 `token_budget` 에 남습니다. 프롬프트 처리 시간은 입력 토큰에 비례하므로 이 상한이 지연의 상한을 만듭니다.
 - **프롬프트 크기 리포트**: `python scripts/prompt_report.py` 가 캐릭터별 고정 프롬프트/예시 글자 수와 전형적인 요청의 토큰 어림값을 보여 줍니다(현재 고정 프롬프트 약 800~1,130자).

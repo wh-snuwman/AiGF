@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -68,6 +69,29 @@ class BudgetTests(unittest.TestCase):
 
 
 class BenchTests(unittest.TestCase):
+    def test_stream_records_answer_without_thinking(self):
+        bench = load_bench()
+        client = Mock()
+        client.chat.return_value = [
+            {"message": {"thinking": "숨은 추론"}},
+            {"message": {"content": "아리스는"}},
+            {"message": {"content": " 솔직해서 좋아요"}},
+            {"eval_count": 8},
+        ]
+        result = bench.stream_once(client, "candidate", [], {}, "5m", no_think=True)
+        self.assertIs(client.chat.call_args.kwargs["think"], False)
+        self.assertEqual(result["answer"], "아리스는 솔직해서 좋아요")
+        self.assertIsNotNone(result["ttft"])
+
+    def test_stream_has_no_ttft_for_empty_answer(self):
+        bench = load_bench()
+        client = Mock()
+        client.chat.return_value = [{"message": {"content": " "}}]
+        result = bench.stream_once(client, "baseline", [], {}, "5m")
+        self.assertNotIn("think", client.chat.call_args.kwargs)
+        self.assertIsNone(result["ttft"])
+        self.assertEqual(result["answer"], "")
+
     def test_slope_ignores_fixed_overhead(self):
         bench = load_bench()
         pts = [(100, 30 + 70), (300, 30 + 210), (600, 30 + 420)]      # 글자당 0.7 + 고정 30

@@ -3,6 +3,9 @@
   (기본)              실제 캐릭터 프롬프트로 N번 요청해 TTFT / 전체 시간 / 토큰 / 생성 속도를 P50·P95·P99 로 측정하고 data/bench/<시각>.json 에 저장
   --n 20              요청 횟수 (기본 20, 첫 요청은 캐시 워밍업이라 통계에서 뺀다)
   --char eunlang      측정에 쓸 캐릭터 (기본: settings 의 character)
+  --model 모델명       벤치마크에서만 쓸 Ollama 모델
+  --no-think          추론 모드를 끈 상태로 측정
+  --roleplay          케이·아리스의 고정 대화 사례와 생성 원문을 저장
   --compare 파일.json   이전 측정 파일과 비교해 변화율을 표시 (프롬프트 압축/설정 변경 전후 비교용)
   --calibrate         글자당 토큰 수를 실측해 data/bench/calib.json 에 저장 (bot/budget.py 가 사용)
   --aux 모델명         보조 교정 모델 후보를 시험: 단독 지연, VRAM 증가, 메인 모델과 동시에 돌릴 때 메인 P95 가 얼마나 느려지는지
@@ -31,6 +34,14 @@ SAMPLES = ["안녕 뭐해", "점심 뭐 먹을까", "나 오늘 너무 피곤해
            "ㅋㅋㅋㅋ 방금 그거 봤어?", "요즘 잠이 안 와", "추천해줄 노래 있어?", "아까 한 말 무슨 뜻이야", "배고프다 야식 시킬까"]
 CORRECT_SAMPLES = ["오늘은 날씨가 좋아서 기분이 좋아 졌어", "그거 진짜 맛있는거 같은데 한번 먹어볼래", "나도 같이 하고 싶은데 시간이 없어서 못 해",
                    "방금 뭐라고 했는지 못 들었어 다시 말해줄래", "게임 하다가 밤 샜더니 너무 피곤하네"]
+ROLEPLAY_CASES = [
+    ("kei", "아리스 말투에 대해 어떻게 생각해?", "", ""),
+    ("kei", "늦어져도 오늘 안에 테스트를 끝내고 싶어요", "aris", "게임 개발"),
+    ("aris", "아리스 먼저 한 판만 확인하고 쉬어요", "kei", "게임 개발"),
+    ("kei", "테스트 덕분에 버그 잡았어 고마워", "", ""),
+    ("kei", "착지할 때 캐릭터가 두 번 튀어", "", ""),
+    ("aris", "아까부터 같은 구간에서 막혀", "", ""),
+]
 
 
 def pct(values: list[float], q: float) -> float:
@@ -73,25 +84,35 @@ def host_info(host: str) -> dict:
     return info
 
 
-def build_messages(cid: str, text: str) -> list[dict]:
+def build_messages(cid: str, text: str, peer_id: str = "", topic: str = "") -> list[dict]:
     from bot.persona import Persona
     p = Persona(cid)
+    speaker = Persona(peer_id).name if peer_id else "유저1"
+    hint = ""
+    if peer_id:
+        hint = (f"\n친구 캐릭터 {speaker}의 말에 네 말투로 답해라. 새 의견이나 제안 하나를 보태라."
+                f" 주제: {topic} 관계: {p.peer_relationship(peer_id)}")
     return [{"role": "system", "content": p.static_prompt()}] + p.example_messages(3) + [
-        {"role": "user", "content": f"유저1: {text}\n\n[지금] 평일 저녁\n기분:평온(약)\n길이:[한 줄]한 문장(20자 안팎)"}]
+        {"role": "user", "content": f"{speaker}: {text}\n\n[지금] 평일 저녁\n기분:평온(약)\n길이:[한 줄]한 문장(20자 안팎){hint}"}]
 
 
-def stream_once(client, model: str, messages: list[dict], options: dict, keep_alive: str) -> dict:
+def stream_once(client, model: str, messages: list[dict], options: dict, keep_alive: str, *, no_think: bool = False) -> dict:
     t0 = time.perf_counter()
     first = None
     last = None
-    for chunk in client.chat(model=model, messages=messages, options=options, keep_alive=keep_alive, stream=True):
-        if first is None and (chunk.get("message") or {}).get("content"):
-            first = time.perf_counter() - t0
+    answer = []
+    thinking = {"think": False} if no_think else {}
+    for chunk in client.chat(model=model, messages=messages, options=options, keep_alive=keep_alive, stream=True, **thinking):
+        content = (chunk.get("message") or {}).get("content") or ""
+        if content:
+            if first is None and content.strip():
+                first = time.perf_counter() - t0
+            answer.append(content)
         last = chunk
     total = time.perf_counter() - t0
     g = (lambda k: float(last.get(k, 0) or 0)) if last else (lambda k: 0.0)
     ev = g("eval_duration") / 1e9
-    return {"ttft": first if first is not None else total, "total": total, "prompt_tokens": int(g("prompt_eval_count")),
+    return {"ttft": first, "total": total, "answer": "".join(answer).strip(), "prompt_tokens": int(g("prompt_eval_count")),
             "completion_tokens": int(g("eval_count")), "load": g("load_duration") / 1e9, "prompt_sec": g("prompt_eval_duration") / 1e9,
             "tps": (g("eval_count") / ev) if ev else 0.0}
 
@@ -101,17 +122,32 @@ def run_bench(args, settings) -> dict:
     cfg = settings["ollama"]
     client = ollama.Client(host=cfg.get("host", "http://127.0.0.1:11434"))
     cid = args.char or settings.get("character", "eunlang")
+    model = args.model or cfg["model"]
     opts = dict(cfg.get("options", {}))
+    cases = ROLEPLAY_CASES if args.roleplay else [(cid, sample, "", "") for sample in SAMPLES]
+    if args.roleplay:
+        opts["num_predict"] = 80
+        opts["seed"] = 42
+    keep_alive = "5m" if args.model or args.roleplay else cfg.get("keep_alive", "24h")
+    stream_once(client, model, build_messages(*cases[0]), opts, keep_alive, no_think=args.no_think)
     rows = []
-    for i in range(args.n + 1):
-        rows.append(stream_once(client, cfg["model"], build_messages(cid, SAMPLES[i % len(SAMPLES)]), opts, cfg.get("keep_alive", "24h")))
-    rows = rows[1:]                                                  # 첫 요청(모델 로드/캐시 워밍업) 제외
-    res = {"time": datetime.now().isoformat(timespec="seconds"), "model": cfg["model"], "character": cid, "n": len(rows),
+    for i in range(args.n):
+        case = cases[(i + 1) % len(cases)]
+        row = stream_once(client, model, build_messages(*case), opts, keep_alive, no_think=args.no_think)
+        rows.append({**row, "character": case[0], "input": case[1], "peer_id": case[2], "topic": case[3]})
+    ttft = [r["ttft"] for r in rows if r["ttft"] is not None]
+    empty = sum(not r["answer"] for r in rows)
+    res = {"time": datetime.now().isoformat(timespec="seconds"), "model": model,
+           "character": "케이·아리스" if args.roleplay else cid, "n": len(rows), "empty_answers": empty,
+           "options": opts, "think": False if args.no_think else None,
            "host": host_info(cfg.get("host", "http://127.0.0.1:11434")),
-           "ttft": dist([r["ttft"] for r in rows]), "total": dist([r["total"] for r in rows]),
+           "ttft": dist(ttft), "total": dist([r["total"] for r in rows]),
            "prompt_tokens": dist([float(r["prompt_tokens"]) for r in rows]), "completion_tokens": dist([float(r["completion_tokens"]) for r in rows]),
            "tokens_per_sec": dist([r["tps"] for r in rows]),
-           "target_3s": {"ttft_p95_ok": pct([r["ttft"] for r in rows], 95) < 3.0, "total_p95_ok": pct([r["total"] for r in rows], 95) < 3.0}}
+           "target_3s": {"ttft_p95_ok": empty == 0 and pct(ttft, 95) < 3.0,
+                         "total_p95_ok": empty == 0 and pct([r["total"] for r in rows], 95) < 3.0}}
+    if args.roleplay:
+        res["samples"] = rows
     return res
 
 
@@ -181,8 +217,11 @@ def aux_test(args, settings) -> dict:
 def compare(new: dict, old: dict) -> list[str]:
     lines = []
     for key in ("ttft", "total", "prompt_tokens", "completion_tokens", "tokens_per_sec"):
+        baseline, candidate = old.get(key, {}), new.get(key, {})
+        if baseline.get("n") == 0 or candidate.get("n") == 0:
+            continue
         for q in ("avg", "p50", "p95"):
-            a, b = old.get(key, {}).get(q), new.get(key, {}).get(q)
+            a, b = baseline.get(q), candidate.get(q)
             if a and b is not None:
                 lines.append(f"{key:<18}{q:<5} {a:>8.3f} -> {b:>8.3f}  ({(b / a - 1) * 100:+.1f}%)")
     return lines
@@ -193,19 +232,32 @@ def show(res: dict) -> None:
     for key, name in (("ttft", "첫 토큰까지(TTFT)"), ("total", "전체 생성 시간"), ("prompt_tokens", "입력 토큰"), ("completion_tokens", "출력 토큰"),
                       ("tokens_per_sec", "생성 속도(토큰/초)")):
         d = res[key]
+        if d["n"] == 0:
+            print(f"{name:<20} 측정값 없음")
+            continue
         print(f"{name:<20} 평균 {d['avg']} · P50 {d['p50']} · P95 {d['p95']} · P99 {d['p99']} · 최대 {d['max']}")
     print("GPU/VRAM:", res["host"].get("gpu") or "nvidia-smi 없음", res["host"].get("ps"))
     print("3초 목표:", res["target_3s"])
+    print("빈 응답:", res["empty_answers"])
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--n", type=int, default=20)
     ap.add_argument("--char")
+    ap.add_argument("--model")
+    ap.add_argument("--no-think", action="store_true")
+    ap.add_argument("--roleplay", action="store_true")
     ap.add_argument("--compare")
     ap.add_argument("--calibrate", action="store_true")
     ap.add_argument("--aux")
     args = ap.parse_args()
+    if args.n < 1:
+        ap.error("--n은 1 이상이어야 합니다.")
+    if args.roleplay and args.char:
+        ap.error("--roleplay는 케이와 아리스를 함께 측정하므로 --char와 함께 쓸 수 없습니다.")
+    if (args.calibrate or args.aux) and (args.model or args.no_think or args.roleplay):
+        ap.error("--model, --no-think, --roleplay는 일반 응답 측정에만 쓸 수 있습니다.")
     from bot.config import load_settings
     settings = load_settings()
     try:
@@ -220,7 +272,7 @@ def main() -> None:
         sys.exit(f"측정 실패: {type(e).__name__}: {e}\nOllama 가 켜져 있고 모델이 설치돼 있는지 확인하세요 (python -m bot.doctor).")
     show(res)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    path = OUT_DIR / f"bench-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
+    path = OUT_DIR / f"bench-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.json"
     path.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
     print("저장:", path)
     if args.compare:
