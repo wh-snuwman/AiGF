@@ -49,6 +49,16 @@ class LLM:
         self.client = AsyncClient(host=cfg.get("host", "http://127.0.0.1:11434"))
         self.host = cfg.get("host", "http://127.0.0.1:11434")
         self.model = cfg["model"]
+        self.think = cfg.get("think")
+        self.strict_model = cfg.get("strict_model", False)
+        self.poly = None
+        if cfg.get("backend", "ollama") == "polystrata":
+            from .polystrata import PolyStrata
+            poly = cfg["polystrata"]
+            self.host = poly["host"]
+            self.poly = PolyStrata(self.host, poly["model"], poly["expected_variant"])
+        elif cfg.get("backend", "ollama") != "ollama":
+            raise ValueError("backend는 ollama 또는 polystrata여야 합니다.")
         self.installed: list[str] = []
         self.model_ok: bool | None = None          # None=아직 확인 안 함
         self.model_note = ""                        # 마지막 점검 결과 (/상태 에 표시)
@@ -66,6 +76,13 @@ class LLM:
 
     async def check(self) -> tuple[bool, str]:
         """Ollama 연결과 모델 설치 여부를 점검한다. 설정한 모델이 없고 같은 계열(예: gemma3:*) 모델이 있으면 그걸로 대신한다."""
+        if self.poly:
+            try:
+                active = await self.poly.check()
+                self.model_ok, self.model_note = True, f"PolyStrata 모델 {active} 사용 가능"
+            except Exception as e:  # noqa: BLE001
+                self.model_ok, self.model_note = False, f"PolyStrata 모델 확인 실패 ({self.host}): {e}"
+            return self.model_ok, self.model_note
         try:
             resp = await self.client.list()
         except Exception as e:  # noqa: BLE001
@@ -73,13 +90,13 @@ class LLM:
             return False, self.model_note
         names = [str(getattr(m, "model", "") or "") for m in (resp.models or [])]
         self.installed = names
-        base = lambda n: n[:-7] if n.endswith(":latest") else n          # noqa: E731
+        base = lambda n: n.casefold().removesuffix(":latest")           # noqa: E731
         if any(base(n) == base(self.model) for n in names):
             self.model_ok, self.model_note = True, f"모델 {self.model} 사용 가능"
             return True, self.model_note
         fam = self.model.split(":")[0]
         alt = [n for n in names if n.split(":")[0] == fam]
-        if alt:
+        if alt and not self.strict_model:
             old, self.model = self.model, alt[0]
             self.model_ok = True
             self.model_note = f"설정한 모델 '{old}' 이(가) 없어 같은 계열 '{alt[0]}' 을(를) 대신 씁니다 (정식으로 쓰려면 `ollama pull {old}`)"
@@ -88,6 +105,15 @@ class LLM:
         self.model_ok = False
         self.model_note = f"모델 '{self.model}' 이(가) Ollama 에 없어요. 설치된 모델: {have}. " + fix_hint(self.model)
         return False, self.model_note
+
+    async def _request(self, messages, options, *, json_mode=False):
+        if self.poly:
+            return await self.poly.chat(messages, options, json_mode=json_mode)
+        extra = {} if self.think is None else {"think": self.think}
+        if json_mode:
+            extra["format"] = "json"
+        return await self.client.chat(model=self.model, messages=messages, options=options,
+                                      keep_alive=self.keep_alive, **extra)
 
     async def chat(self, messages: list[dict[str, Any]], images: Optional[list[bytes]] = None,
                    _retry: bool = True, **override: Any) -> LLMResult:
@@ -99,10 +125,9 @@ class LLM:
             msgs = [dict(m) for m in messages]
             msgs[-1]["images"] = images
         try:
-            resp = await self.client.chat(
-                model=self.model, messages=msgs, options=opts, keep_alive=self.keep_alive)
+            resp = await self._request(msgs, opts)
         except Exception as e:  # noqa: BLE001
-            if getattr(e, "status_code", None) == 404:                 # 모델이 없다 → 점검하고(같은 계열이 있으면 대체) 한 번 다시 시도
+            if not self.poly and getattr(e, "status_code", None) == 404:
                 old = self.model
                 ok, note = await self.check()
                 if ok and self.model != old and _retry:
@@ -128,16 +153,16 @@ class LLM:
         """봇 시작 시 모델을 미리 VRAM 에 올리고, 고정 프롬프트(system+예시)를 한 번 계산해 KV 캐시에 올려둔다.
         그러면 첫 실제 응답도 캐시가 적중해서 프롬프트 처리 시간이 줄어든다."""
         try:
-            await self.client.chat(
-                model=self.model, messages=messages or [{"role": "user", "content": "안녕"}],
-                options={"num_predict": 1, "num_ctx": self.options.get("num_ctx", 6144)},
-                keep_alive=self.keep_alive)
+            await self._request(messages or [{"role": "user", "content": "안녕"}],
+                                {"num_predict": 1, "num_ctx": self.options.get("num_ctx", 6144)})
             log.info("모델 웜업 완료: %s", self.model)
         except Exception as e:  # noqa: BLE001
             log.warning("모델 웜업 실패: %s", e)
 
     async def loaded_models(self) -> list[tuple[str, int, int]]:
         """현재 메모리에 올라간 모델 [(이름, 전체 크기, VRAM 크기)]"""
+        if self.poly:
+            return []
         resp = await self.client.ps()
         return [(m.model, int(m.size or 0), int(m.size_vram or 0)) for m in resp.models]
 
@@ -160,12 +185,10 @@ class LLM:
 [대화]
 {dialogue}"""
         try:
-            resp = await self.client.chat(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                options={"temperature": 0.2, "num_ctx": self.options.get("num_ctx", 6144), "num_predict": 300},
-                format="json",
-                keep_alive=self.keep_alive,
+            resp = await self._request(
+                [{"role": "user", "content": prompt}],
+                {"temperature": 0.2, "num_ctx": self.options.get("num_ctx", 6144), "num_predict": 300},
+                json_mode=True,
             )
             pt, ct = _tokens(resp)
             text = resp["message"]["content"]

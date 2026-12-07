@@ -4,6 +4,7 @@
   --n 20              요청 횟수 (기본 20, 첫 요청은 캐시 워밍업이라 통계에서 뺀다)
   --char eunlang      측정에 쓸 캐릭터 (기본: settings 의 character)
   --model 모델명       벤치마크에서만 쓸 Ollama 모델
+  --backend 엔진      ollama 또는 polystrata (생략하면 설정 사용)
   --no-think          추론 모드를 끈 상태로 측정
   --roleplay          케이·아리스의 고정 대화 사례와 생성 원문을 저장
   --compare 파일.json   이전 측정 파일과 비교해 변화율을 표시 (프롬프트 압축/설정 변경 전후 비교용)
@@ -22,8 +23,10 @@ import sys
 import threading
 import time
 import urllib.request
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -114,36 +117,75 @@ def stream_once(client, model: str, messages: list[dict], options: dict, keep_al
     ev = g("eval_duration") / 1e9
     return {"ttft": first, "total": total, "answer": "".join(answer).strip(), "prompt_tokens": int(g("prompt_eval_count")),
             "completion_tokens": int(g("eval_count")), "load": g("load_duration") / 1e9, "prompt_sec": g("prompt_eval_duration") / 1e9,
-            "tps": (g("eval_count") / ev) if ev else 0.0}
+            "tps": (g("eval_count") / ev) if ev else None}
+
+
+@contextmanager
+def benchmark_client(cfg, backend):
+    if backend == "ollama":
+        import ollama
+        yield ollama.Client(host=cfg.get("host", "http://127.0.0.1:11434")), None
+        return
+
+    import httpx
+    from bot.polystrata import active_model, request_body
+
+    poly = cfg["polystrata"]
+    with httpx.Client(base_url=poly["host"], timeout=120, trust_env=False) as client:
+        health = client.get("/health", timeout=5)
+        health.raise_for_status()
+        active = active_model(health.json(), poly["expected_variant"])
+
+        def chat(*, model, messages, options, **kwargs):
+            body = request_body(model, messages, options)
+            body.update(stream=True, stream_options={"include_usage": True})
+            with client.stream("POST", "/v1/chat/completions", json=body) as resp:
+                resp.raise_for_status()
+                for line in resp.iter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    packet = line[5:].strip()
+                    if packet == "[DONE]":
+                        break
+                    event = json.loads(packet)
+                    if event.get("error"):
+                        raise RuntimeError("PolyStrata 스트리밍 요청이 실패했습니다.")
+                    choices = event.get("choices") or []
+                    usage = event.get("usage") or {}
+                    yield {"message": choices[0].get("delta", {}) if choices else {},
+                           "prompt_eval_count": usage.get("prompt_tokens"), "eval_count": usage.get("completion_tokens")}
+
+        yield SimpleNamespace(chat=chat), active
 
 
 def run_bench(args, settings) -> dict:
-    import ollama
     cfg = settings["ollama"]
-    client = ollama.Client(host=cfg.get("host", "http://127.0.0.1:11434"))
+    backend = args.backend or cfg.get("backend", "ollama")
     cid = args.char or settings.get("character", "eunlang")
-    model = args.model or cfg["model"]
+    model = (args.model or cfg["model"]) if backend == "ollama" else cfg["polystrata"]["model"]
+    no_think = args.no_think or (model == cfg["model"] and cfg.get("think") is False)
     opts = dict(cfg.get("options", {}))
     cases = ROLEPLAY_CASES if args.roleplay else [(cid, sample, "", "") for sample in SAMPLES]
     if args.roleplay:
         opts["num_predict"] = 80
         opts["seed"] = 42
     keep_alive = "5m" if args.model or args.roleplay else cfg.get("keep_alive", "24h")
-    stream_once(client, model, build_messages(*cases[0]), opts, keep_alive, no_think=args.no_think)
     rows = []
-    for i in range(args.n):
-        case = cases[(i + 1) % len(cases)]
-        row = stream_once(client, model, build_messages(*case), opts, keep_alive, no_think=args.no_think)
-        rows.append({**row, "character": case[0], "input": case[1], "peer_id": case[2], "topic": case[3]})
+    with benchmark_client(cfg, backend) as (client, active):
+        stream_once(client, model, build_messages(*cases[0]), opts, keep_alive, no_think=no_think)
+        for i in range(args.n):
+            case = cases[(i + 1) % len(cases)]
+            row = stream_once(client, model, build_messages(*case), opts, keep_alive, no_think=no_think)
+            rows.append({**row, "character": case[0], "input": case[1], "peer_id": case[2], "topic": case[3]})
     ttft = [r["ttft"] for r in rows if r["ttft"] is not None]
     empty = sum(not r["answer"] for r in rows)
-    res = {"time": datetime.now().isoformat(timespec="seconds"), "model": model,
+    res = {"time": datetime.now().isoformat(timespec="seconds"), "model": active or model, "backend": backend,
            "character": "케이·아리스" if args.roleplay else cid, "n": len(rows), "empty_answers": empty,
-           "options": opts, "think": False if args.no_think else None,
-           "host": host_info(cfg.get("host", "http://127.0.0.1:11434")),
+           "options": opts, "think": False if no_think or backend == "polystrata" else None,
+           "host": host_info(cfg.get("host", "http://127.0.0.1:11434")) if backend == "ollama" else {},
            "ttft": dist(ttft), "total": dist([r["total"] for r in rows]),
            "prompt_tokens": dist([float(r["prompt_tokens"]) for r in rows]), "completion_tokens": dist([float(r["completion_tokens"]) for r in rows]),
-           "tokens_per_sec": dist([r["tps"] for r in rows]),
+           "tokens_per_sec": dist([r["tps"] for r in rows if r["tps"] is not None]),
            "target_3s": {"ttft_p95_ok": empty == 0 and pct(ttft, 95) < 3.0,
                          "total_p95_ok": empty == 0 and pct([r["total"] for r in rows], 95) < 3.0}}
     if args.roleplay:
@@ -246,6 +288,7 @@ def main() -> None:
     ap.add_argument("--n", type=int, default=20)
     ap.add_argument("--char")
     ap.add_argument("--model")
+    ap.add_argument("--backend", choices=("ollama", "polystrata"))
     ap.add_argument("--no-think", action="store_true")
     ap.add_argument("--roleplay", action="store_true")
     ap.add_argument("--compare")
@@ -256,10 +299,12 @@ def main() -> None:
         ap.error("--n은 1 이상이어야 합니다.")
     if args.roleplay and args.char:
         ap.error("--roleplay는 케이와 아리스를 함께 측정하므로 --char와 함께 쓸 수 없습니다.")
-    if (args.calibrate or args.aux) and (args.model or args.no_think or args.roleplay):
-        ap.error("--model, --no-think, --roleplay는 일반 응답 측정에만 쓸 수 있습니다.")
+    if (args.calibrate or args.aux) and (args.model or args.no_think or args.roleplay or args.backend):
+        ap.error("--model, --no-think, --roleplay, --backend는 일반 응답 측정에만 쓸 수 있습니다.")
     from bot.config import load_settings
     settings = load_settings()
+    if (args.backend or settings["ollama"].get("backend")) == "polystrata" and args.model:
+        ap.error("PolyStrata에서 모델은 서버 실행 시 선택합니다.")
     try:
         if args.calibrate:
             print("토큰 계수 실측:", calibrate(settings), "→ data/bench/calib.json 저장")
@@ -269,7 +314,8 @@ def main() -> None:
             return
         res = run_bench(args, settings)
     except Exception as e:  # noqa: BLE001
-        sys.exit(f"측정 실패: {type(e).__name__}: {e}\nOllama 가 켜져 있고 모델이 설치돼 있는지 확인하세요 (python -m bot.doctor).")
+        backend = args.backend or settings["ollama"].get("backend", "ollama")
+        sys.exit(f"측정 실패: {type(e).__name__}: {e}\n{backend} 서버와 모델을 확인하세요.")
     show(res)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     path = OUT_DIR / f"bench-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.json"

@@ -7,8 +7,15 @@
 character: "eunlang"          # eunlang / miku / teto
 
 ollama:
+  backend: "ollama"             # 실험 브랜치에서 polystrata로 전환 가능
   host: "http://127.0.0.1:11434"
-  model: "gemma3:12b"          # 메인 대화 모델
+  model: "hf.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL"
+  think: false
+  strict_model: true
+  polystrata:
+    host: "http://127.0.0.1:8080"
+    model: "strata"
+    expected_variant: "qat-ud-q4_k_xl"
   keep_alive: "24h"            # 모델을 VRAM에 오래 상주시킴 (속도: 다시 로드할 필요 없음)
   temp_jitter: 0.05            # 호출마다 temperature 를 ±이만큼 랜덤으로 흔든다 (같은 말투 고착 방지)
   options:
@@ -20,7 +27,7 @@ ollama:
     frequency_penalty: 0.0     # 끔 (켜면 조사/어미까지 피해서 말이 어색해짐)
     presence_penalty: 0.0
     min_p: 0.05                # 확률이 너무 낮은 이상한 단어를 걸러서 문장이 안정적
-    num_ctx: 6144              # 컨텍스트 길이 (줄이면 빨라짐. 프롬프트가 잘리면 8192로)
+    num_ctx: 8192              # PolyStrata의 최소 설정과 맞춰 비교
     num_predict: 300           # 답변 최대 토큰 (짧게 유지)
 
 discord:
@@ -72,7 +79,7 @@ idle:
   active_hours: [10, 24]         # 이 시간대(KST)에만 (시작시, 끝시: 끝은 포함 안 함)
 
 memory:
-  db_path: "data/memory.db"   # 서버별 분리 이전의 단일 DB 위치 (첫 실행 때 서버별로 나눈 뒤 백업). 서버별 DB 는 이 폴더 아래 guilds/<서버id>/memory.db
+  db_path: "data/gemma4-experiment/memory.db"  # 실험 서버 데이터와 운영 DB를 분리한다
   history_turns: 10            # 프롬프트에 넣을 최근 채널 대화 개수(메시지 단위)
   extract_every: 10            # 유저에게 N번 대답할 때마다 장기 기억(사실) 추출
   max_facts_in_prompt: 8

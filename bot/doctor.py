@@ -58,6 +58,12 @@ async def run() -> int:
     else:
         print(f"{OK} DISCORD_TOKEN 설정됨 (길이 {len(token)})")
 
+    if settings["ollama"].get("backend") == "polystrata":
+        from .llm import LLM
+        ok, note = await LLM(settings["ollama"]).check()
+        print(f"{OK if ok else BAD} {note}")
+        return bad + (not ok)
+
     model = settings["ollama"]["model"]
     host = settings["ollama"].get("host", "http://127.0.0.1:11434")
     try:
@@ -69,7 +75,7 @@ async def run() -> int:
         print(f"{BAD} Ollama 에 연결할 수 없어요 ({host}): {type(e).__name__}\n     → 다른 터미널에서 `bash scripts/run_ollama.sh` 로 켜세요.")
         return bad + 1
 
-    base = lambda n: n[:-7] if n.endswith(":latest") else n          # noqa: E731
+    base = lambda n: n.casefold().removesuffix(":latest")           # noqa: E731
     cc = settings.get("corrector") or {}
     if cc.get("enabled"):                                             # 문법 교정용 작은 모델
         cm = cc.get("model", "qwen2.5:3b")
@@ -81,7 +87,7 @@ async def run() -> int:
         print(f"{OK} 모델 {model} 설치됨")
     else:
         fam = [n for n in names if n.split(":")[0] == model.split(":")[0]]
-        if fam:
+        if fam and not settings["ollama"].get("strict_model"):
             print(f"{WARN}모델 {model} 은 없지만 같은 계열 {fam[0]} 이 있어 봇이 그걸 대신 씁니다 (정식: `ollama pull {model}`)")
         else:
             bad += 1
@@ -99,7 +105,7 @@ async def run() -> int:
                 print(f"        pkill -x ollama; OLLAMA_MODELS={d} ollama serve")
             else:
                 print("     모델 파일을 찾지 못했어요(/mnt/hdd/ollama/models, ~/.ollama/models, /usr/share/ollama/.ollama/models).")
-                print(f"     → 새로 받으세요(약 8GB): `ollama pull {model}`")
+                print(f"     → 새로 받으세요: `ollama pull {model}`")
             if names:
                 print(f"     (또는 config/settings.yaml 의 ollama.model 을 설치된 모델 {', '.join(names[:4])} 중 하나로 바꿔도 되지만 말투/속도가 달라지고, 12GB VRAM 에는 26b 급이 너무 커요)")
 

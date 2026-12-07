@@ -78,6 +78,14 @@
   ollama pull hf.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL
   python scripts/bench.py --model hf.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL --no-think --roleplay --n 18 --compare data/bench/기준파일.json
   ```
+
+#### Gemma 4 실험 브랜치 실행
+
+`codex/gemma4-experiment`는 Gemma 4 26B-A4B QAT를 기본으로 사용하고, 대화 DB는 `data/gemma4-experiment/` 아래에 저장합니다. 운영 봇과 동시에 실행할 때는 별도 Discord 봇 계정과 테스트 채널을 사용하세요.
+
+- **Ollama**는 `pip install -r requirements.txt`로 의존성을 갱신하고 위 명령으로 모델을 받은 뒤 `bash run.sh`로 봇을 실행합니다. 모델이 없으면 다른 양자화로 자동 대체하지 않습니다.
+- **PolyStrata**는 [설치 문서](https://github.com/simplexai-labs/PolyStrata/blob/main/docs/AI_SETUP.md)에 따라 PolyStrata 디렉터리에서 `./setup.sh --family gemma4 --model QAT-UD-Q4_K_XL --context 8192`로 실행합니다. Windows에서는 `START-HERE.bat`에 같은 옵션을 전달합니다. AIGF의 `ollama.backend`를 `polystrata`로 바꾸면 봇이 로컬 8080 포트로 연결합니다. 문법 교정은 계속 별도 Ollama 모델을 사용합니다.
+- **엔진 비교**는 `python scripts/bench.py --backend polystrata --roleplay --n 18 --compare data/bench/Ollama결과.json`으로 실행합니다. 두 엔진은 한 번에 하나씩 실행해 메모리 경쟁을 피하세요. PolyStrata 측정에서는 첫 응답과 전체 지연을 비교할 수 있으며 생성 전용 시간과 VRAM 통계는 제공하지 않습니다.
 - **토큰 계수 보정**: `python scripts/bench.py --calibrate` 가 모델로 글자당 토큰 수(한글/영문)를 실측해 `data/bench/calib.json` 에 저장하고, 예산 계산이 그 값을 씁니다(측정 전에는 넉넉한 기본값).
 - **토큰 예산** (`prompt.budget_tokens`, 기본 3200): system + 예시 + 대화 + 상황의 토큰 어림값이 예산을 넘으면 오래된 대화부터 줄입니다(현재 메시지와 최근 `keep_last` 개는 보호, 0 이면 끔). 줄인 내역은 trace 의 `token_budget` 에 남습니다. 프롬프트 처리 시간은 입력 토큰에 비례하므로 이 상한이 지연의 상한을 만듭니다.
 - **프롬프트 크기 리포트**: `python scripts/prompt_report.py` 가 캐릭터별 고정 프롬프트/예시 글자 수와 전형적인 요청의 토큰 어림값을 보여 줍니다(현재 고정 프롬프트 약 800~1,130자).
